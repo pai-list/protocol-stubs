@@ -15,5 +15,12 @@
     { "pattern": "harness.axiomid.app/*", "zone_name": "axiomid.app" },
     { "pattern": "node.axiomid.app/*", "zone_name": "axiomid.app" },
     { "pattern": "agdp.axiomid.app/*", "zone_name": "axiomid.app" }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB_SKILLS",
+      "database_name": "pai-skills",
+      "database_id": "d4608dae-ca25-450c-93f8-92e3c7136073"
+    }
   ]
 }
