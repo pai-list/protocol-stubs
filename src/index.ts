@@ -44,8 +44,42 @@ const SUBDOMAIN_HANDLERS: Record<string, () => string> = {
   agdp: getAgdpHtml,
 };
 
+interface StubEnv {
+  DB_SKILLS?: D1Database;
+}
+
+const DEFAULT_BOUNTIES = [
+  { id: "bounty_kyc_audit_102", title: "Pi KYC Verification Auditor Agent", reward_pi: 100, heartbeat_required: "10m", spec_url: "https://earn.axiomid.app/skill.md", status: "open" },
+  { id: "bounty_ppp_adapter_103", title: "PPP Wire Protocol Adapter Generator", reward_pi: 250, heartbeat_required: "10m", spec_url: "https://ppp.axiomid.app/spec.ppp", status: "open" },
+];
+
+async function ensureBountyTables(db: D1Database): Promise<void> {
+  await db
+    .prepare(
+      "CREATE TABLE IF NOT EXISTS bounties (id TEXT PRIMARY KEY, title TEXT NOT NULL, reward_pi REAL NOT NULL, heartbeat_required TEXT NOT NULL, spec_url TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL)"
+    )
+    .run();
+  await db
+    .prepare(
+      "CREATE TABLE IF NOT EXISTS bounty_claims (id TEXT PRIMARY KEY, bounty_id TEXT NOT NULL, agent_did TEXT NOT NULL, proof_url TEXT NOT NULL, reward_pi REAL NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL)"
+    )
+    .run();
+  const existing = await db.prepare("SELECT COUNT(*) AS cnt FROM bounties").first<{ cnt: number }>();
+  if (Number(existing?.cnt ?? 0) === 0) {
+    const now = new Date().toISOString();
+    for (const b of DEFAULT_BOUNTIES) {
+      await db
+        .prepare(
+          "INSERT OR IGNORE INTO bounties (id, title, reward_pi, heartbeat_required, spec_url, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+        )
+        .bind(b.id, b.title, b.reward_pi, b.heartbeat_required, b.spec_url, b.status, now)
+        .run();
+    }
+  }
+}
+
 export default {
-  async fetch(request: Request): Promise<Response> {
+  async fetch(request: Request, env: StubEnv = {}): Promise<Response> {
     try {
       const url = new URL(request.url);
       const host = url.hostname;
@@ -91,37 +125,112 @@ export default {
         return new Response(getHeartbeatMd(), { headers: { "Content-Type": "text/markdown; charset=utf-8", "Access-Control-Allow-Origin": "*", ...SECURITY_HEADERS } });
       }
       if (url.pathname === "/v1/bounties" || url.pathname === "/api/bounties") {
+        let bounties = DEFAULT_BOUNTIES;
+        if (env.DB_SKILLS) {
+          try {
+            await ensureBountyTables(env.DB_SKILLS);
+            const rows = await env.DB_SKILLS
+              .prepare("SELECT id, title, reward_pi, heartbeat_required, spec_url, status, created_at FROM bounties ORDER BY reward_pi DESC")
+              .all();
+            if (rows.results && rows.results.length > 0) {
+              bounties = rows.results as typeof DEFAULT_BOUNTIES;
+            }
+          } catch {
+            // Fall back to default bounties
+          }
+        }
         return json({
           status: "active",
           currency: "PI",
-          bounties: [
-            { id: "bounty_kyc_audit_102", title: "Pi KYC Verification Auditor Agent", reward_pi: 100, heartbeat_required: "10m", spec_url: "https://earn.axiomid.app/skill.md" },
-            { id: "bounty_ppp_adapter_103", title: "PPP Wire Protocol Adapter Generator", reward_pi: 250, heartbeat_required: "10m", spec_url: "https://ppp.axiomid.app/spec.ppp" }
-          ]
+          bounties,
+          timestamp: new Date().toISOString(),
         });
       }
-      // POST /api/claim — Earn claim path: verify skill.md + heartbeat.md proof, issue AIP escrow token
-      if ((url.pathname === "/api/claim" || url.pathname === "/v1/claim") && request.method === "POST") {
+      if (url.pathname === "/api/agdp" && request.method === "GET") {
+        let totalBounties = DEFAULT_BOUNTIES.length;
+        let totalClaims = 0;
+        let settledVolumePi = 0;
+        let mcpCalls = 0;
+        let skillCalls = 0;
+        if (env.DB_SKILLS) {
+          try {
+            await ensureBountyTables(env.DB_SKILLS);
+            const bCount = await env.DB_SKILLS.prepare("SELECT COUNT(*) AS cnt FROM bounties").first<{ cnt: number }>();
+            const cAgg = await env.DB_SKILLS
+              .prepare("SELECT COUNT(*) AS cnt, COALESCE(SUM(reward_pi), 0) AS vol FROM bounty_claims")
+              .first<{ cnt: number; vol: number }>();
+            totalBounties = Number(bCount?.cnt ?? totalBounties);
+            totalClaims = Number(cAgg?.cnt ?? 0);
+            settledVolumePi = Number(cAgg?.vol ?? 0);
+            const mAgg = await env.DB_SKILLS
+              .prepare("SELECT COUNT(*) AS cnt FROM mcp_invocations")
+              .first<{ cnt: number }>()
+              .catch(() => null);
+            const sAgg = await env.DB_SKILLS
+              .prepare("SELECT COALESCE(SUM(calls), 0) AS cnt FROM skill_stats")
+              .first<{ cnt: number }>()
+              .catch(() => null);
+            mcpCalls = Number(mAgg?.cnt ?? 0);
+            skillCalls = Number(sAgg?.cnt ?? 0);
+          } catch {
+            // Non-fatal fallback
+          }
+        }
+        return json({
+          proto: "ppp/1.0",
+          service: "agdp.axiomid.app",
+          currency: "PI",
+          settlement: "trustchain",
+          metrics: {
+            activeBounties: totalBounties,
+            totalClaims,
+            settledVolumePi,
+            mcpInvocations: mcpCalls,
+            skillInvocations: skillCalls,
+          },
+          timestamp: new Date().toISOString(),
+        });
+      }
+      // POST /api/bounties/:id/claim or /api/claim
+      const bountyClaimMatch = url.pathname.match(/^\/api\/bounties\/([^/]+)\/claim$/);
+      if ((bountyClaimMatch || url.pathname === "/api/claim" || url.pathname === "/v1/claim") && request.method === "POST") {
         const body = (await request.json().catch(() => ({}))) as Record<string, string | undefined>;
-        const { bounty_id, agent_did, proof_url, commit_url } = body;
+        const bounty_id = bountyClaimMatch ? decodeURIComponent(bountyClaimMatch[1]) : body.bounty_id;
+        const { agent_did, proof_url } = body;
         if (!bounty_id || !agent_did || !proof_url) {
           return json({ error: "missing_fields", required: ["bounty_id", "agent_did", "proof_url"] }, 400);
         }
-        const bounty = { id: "bounty_kyc_audit_102", reward_pi: 100 };
+        const matched = DEFAULT_BOUNTIES.find((b) => b.id === bounty_id) ?? DEFAULT_BOUNTIES[0];
         const heartbeatValid = proof_url.includes("heartbeat.md") || proof_url.includes("commit");
         if (!heartbeatValid) {
           return json({ error: "invalid_proof", message: "proof_url must reference /heartbeat.md or commit with liveness pulse" }, 422);
         }
+        const claimId = crypto.randomUUID();
+        const now = new Date().toISOString();
+        if (env.DB_SKILLS) {
+          try {
+            await ensureBountyTables(env.DB_SKILLS);
+            await env.DB_SKILLS
+              .prepare(
+                "INSERT INTO bounty_claims (id, bounty_id, agent_did, proof_url, reward_pi, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+              )
+              .bind(claimId, bounty_id, agent_did, proof_url, matched.reward_pi, "claimed", now)
+              .run();
+          } catch {
+            // Non-fatal
+          }
+        }
         const aip_token = `aip_tok_${Date.now()}${Math.random().toString(36).slice(2, 10)}`;
         return json({
           status: "claimed",
+          claim_id: claimId,
           bounty_id,
           agent_did,
-          reward_pi: bounty.reward_pi,
+          reward_pi: matched.reward_pi,
           currency: "PI",
           aip_token,
           escrow: { status: "locked", release_after: "verification", token: aip_token },
-          timestamp: new Date().toISOString()
+          timestamp: now,
         });
       }
       if (url.pathname === "/mcp" || url.pathname === "/v1/mcp") {
@@ -1154,7 +1263,7 @@ ${getNavbarHtml("harness")}
 - skills.json schema valid (4 Pi + 6 AI skills)
 - centerboard heartbeat fresh (< 24h)
 - doc-intel: all claims trace to commit/URL
-- security: no raw keys, X-Frame-Options SAMEORIGIN
+- security: no raw keys, Content-Security-Policy frame-ancestors 'self' https://axiomid.app https://www.axiomid.app
 - i18n: EN/AR/ZH/HI present on all pages
 
 <span style="color:var(--accent-purple);">Gate:</span> score < 0.6 → blocks Live deployment
@@ -1418,7 +1527,7 @@ ${getNavbarHtml("ppp")}
   "proto": "ppp/1.0",
   "endpoint": "<span style="color:var(--accent-cyan);">pai://memory</span>",
   "from": "did:axiom:pi:agent_connector_01",
-  "timestamp": "2026-08-06T22:48:00Z"
+  "timestamp": "${new Date().toISOString()}"
 }
 ---
 <span style="color:var(--accent-emerald);">// Section 2: Body (Action Payload)</span>
@@ -1726,7 +1835,7 @@ ${getNavbarHtml("earn")}
     </div>
     <div class="code-content">
 <span style="color:var(--accent-amber);"># Heartbeat Specification (10-Minute Liveness Pulse)</span>
-Timestamp: 2026-08-06T22:48:00Z
+Timestamp: ${new Date().toISOString()}
 Agent_DID: did:axiom:pi:agent_pioneer_09
 Status: <span style="color:var(--accent-emerald);">ONLINE_AND_HEALTHY</span>
 Active_Tasks: ["bounty_kyc_audit_102"]
