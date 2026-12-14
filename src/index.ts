@@ -14,11 +14,98 @@
 /** Security headers applied to every response */
 const SECURITY_HEADERS: Record<string, string> = {
   "X-Content-Type-Options": "nosniff",
-  "Content-Security-Policy": "frame-ancestors 'self' https://axiomid.app https://*.axiomid.app",
+  "Content-Security-Policy": "object-src 'none'; base-uri 'self'; frame-ancestors 'self' https://axiomid.app https://*.axiomid.app",
   "Referrer-Policy": "strict-origin-when-cross-origin",
   "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
   "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
 };
+
+function escapeHtml(input: string): string {
+  return input
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function generateSecureAipToken(): string {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `aip_tok_${hex}`;
+}
+
+function isValidAgentDid(did: string): boolean {
+  return /^did:axiom:[a-z0-9:._-]{3,128}$/i.test(did);
+}
+
+function isValidProofUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    const path = parsed.pathname;
+
+    if (host === "github.com") {
+      return /^\/[^/]+\/[^/]+\/(?:commit\/[0-9a-f]{7,40}|pull\/\d+)(?:\/.*)?$/i.test(path);
+    }
+    if (host === "axiomid.app" || host.endsWith(".axiomid.app")) {
+      return path === "/heartbeat.md" || path.endsWith("/heartbeat.md");
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+async function authorizeEdgeMutation(
+  request: Request,
+  env: StubEnv,
+): Promise<{ authorized: true; subject: string } | { authorized: false; status: number; error: string }> {
+  const authHeader = request.headers.get("Authorization");
+  const bearer = authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : null;
+  const headerSecret = request.headers.get("X-AIP-Secret")?.trim() || null;
+  const presentedSecret = headerSecret || bearer;
+
+  if (!presentedSecret) {
+    return { authorized: false, status: 401, error: "Authentication required" };
+  }
+
+  if (env.AIP_ISSUER_SECRET && constantTimeEqual(presentedSecret, env.AIP_ISSUER_SECRET)) {
+    return { authorized: true, subject: "aip-issuer" };
+  }
+
+  // Fallback: verify caller's Pi access token via Pi Platform API /v2/me
+  if (bearer) {
+    const piApiBase = env.PI_API_BASE_URL || "https://api.minepi.com";
+    try {
+      const resp = await fetch(`${piApiBase}/v2/me`, {
+        headers: { Authorization: `Bearer ${bearer}` },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (resp.ok) {
+        const data = (await resp.json()) as { uid?: unknown };
+        if (typeof data.uid === "string" && data.uid.trim()) {
+          return { authorized: true, subject: `did:axiom:pi:${encodeURIComponent(data.uid.trim())}` };
+        }
+      }
+    } catch {
+      // Fail closed below
+    }
+  }
+
+  return { authorized: false, status: 401, error: "Invalid or unauthorized credentials" };
+}
 
 function html(body: string, status = 200): Response {
   return new Response(body, {
@@ -46,6 +133,8 @@ const SUBDOMAIN_HANDLERS: Record<string, () => string> = {
 
 interface StubEnv {
   DB_SKILLS?: D1Database;
+  AIP_ISSUER_SECRET?: string;
+  PI_API_BASE_URL?: string;
 }
 
 const DEFAULT_BOUNTIES = [
@@ -89,7 +178,7 @@ export default {
       if (request.method === "OPTIONS") {
         return new Response(null, {
           status: 204,
-          headers: { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type", ...SECURITY_HEADERS },
+          headers: { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, Authorization, X-AIP-Secret", ...SECURITY_HEADERS },
         });
       }
 
@@ -191,36 +280,64 @@ export default {
           timestamp: new Date().toISOString(),
         });
       }
-      // POST /api/bounties/:id/claim or /api/claim
+      // POST /api/bounties/:id/claim or /api/claim (authenticated, strict bounty & proof validation)
       const bountyClaimMatch = url.pathname.match(/^\/api\/bounties\/([^/]+)\/claim$/);
       if ((bountyClaimMatch || url.pathname === "/api/claim" || url.pathname === "/v1/claim") && request.method === "POST") {
+        const auth = await authorizeEdgeMutation(request, env);
+        if (!auth.authorized) {
+          return json({ error: "unauthorized", message: auth.error }, auth.status);
+        }
+
         const body = (await request.json().catch(() => ({}))) as Record<string, string | undefined>;
         const bounty_id = bountyClaimMatch ? decodeURIComponent(bountyClaimMatch[1]) : body.bounty_id;
         const { agent_did, proof_url } = body;
         if (!bounty_id || !agent_did || !proof_url) {
           return json({ error: "missing_fields", required: ["bounty_id", "agent_did", "proof_url"] }, 400);
         }
-        const matched = DEFAULT_BOUNTIES.find((b) => b.id === bounty_id) ?? DEFAULT_BOUNTIES[0];
-        const heartbeatValid = proof_url.includes("heartbeat.md") || proof_url.includes("commit");
-        if (!heartbeatValid) {
-          return json({ error: "invalid_proof", message: "proof_url must reference /heartbeat.md or commit with liveness pulse" }, 422);
+        if (!isValidAgentDid(agent_did)) {
+          return json({ error: "invalid_agent_did", message: "agent_did must be a valid did:axiom:* identifier" }, 400);
         }
+        if (!isValidProofUrl(proof_url)) {
+          return json({ error: "invalid_proof", message: "proof_url must be an HTTPS GitHub commit/PR URL or *.axiomid.app/heartbeat.md URL" }, 422);
+        }
+
+        let matched: { id: string; reward_pi: number; status: string } | null = null;
+        if (env.DB_SKILLS) {
+          await ensureBountyTables(env.DB_SKILLS);
+          matched = await env.DB_SKILLS
+            .prepare("SELECT id, reward_pi, status FROM bounties WHERE id = ?")
+            .bind(bounty_id)
+            .first<{ id: string; reward_pi: number; status: string }>();
+        } else {
+          matched = DEFAULT_BOUNTIES.find((b) => b.id === bounty_id) ?? null;
+        }
+
+        if (!matched) {
+          return json({ error: "bounty_not_found", message: `Unknown bounty_id: ${bounty_id}` }, 404);
+        }
+        if (matched.status !== "open") {
+          return json({ error: "bounty_closed", message: "Bounty is no longer open for claims" }, 409);
+        }
+
         const claimId = crypto.randomUUID();
         const now = new Date().toISOString();
         if (env.DB_SKILLS) {
-          try {
-            await ensureBountyTables(env.DB_SKILLS);
-            await env.DB_SKILLS
-              .prepare(
-                "INSERT INTO bounty_claims (id, bounty_id, agent_did, proof_url, reward_pi, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
-              )
-              .bind(claimId, bounty_id, agent_did, proof_url, matched.reward_pi, "claimed", now)
-              .run();
-          } catch {
-            // Non-fatal
+          const dup = await env.DB_SKILLS
+            .prepare("SELECT id FROM bounty_claims WHERE bounty_id = ? AND agent_did = ?")
+            .bind(bounty_id, agent_did)
+            .first<{ id: string }>();
+          if (dup) {
+            return json({ error: "duplicate_claim", message: "Agent has already claimed this bounty" }, 409);
           }
+
+          await env.DB_SKILLS
+            .prepare(
+              "INSERT INTO bounty_claims (id, bounty_id, agent_did, proof_url, reward_pi, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+            )
+            .bind(claimId, bounty_id, agent_did, proof_url, matched.reward_pi, "claimed", now)
+            .run();
         }
-        const aip_token = `aip_tok_${Date.now()}${Math.random().toString(36).slice(2, 10)}`;
+        const aip_token = generateSecureAipToken();
         return json({
           status: "claimed",
           claim_id: claimId,
@@ -243,7 +360,20 @@ export default {
         });
       }
       if (url.pathname === "/v1/tokens/issue") {
-        return json({ status: "granted", aip_token: "aip_tok_9918237198273918", expires_in: 3600, scope: ["llm:proxy", "pi:payment_read"] });
+        if (request.method !== "POST") {
+          return json({ error: "method_not_allowed", message: "Use POST with valid Bearer authorization" }, 405);
+        }
+        const auth = await authorizeEdgeMutation(request, env);
+        if (!auth.authorized) {
+          return json({ error: "unauthorized", message: auth.error }, auth.status);
+        }
+        return json({
+          status: "granted",
+          subject: auth.subject,
+          aip_token: generateSecureAipToken(),
+          expires_in: 3600,
+          scope: ["llm:proxy", "pi:payment_read"],
+        });
       }
       if (url.pathname === "/spec.ppp") {
         return new Response(`Header: { "proto": "ppp/1.0", "endpoint": "pai://memory", "from": "did:axiom:pi:agent_connector_01" }\n---\nBody: { "type": "plug.connect", "target": "wikigraph_7layer" }\n---\nReceipt: { "digest": "sha256:77a1b2c3d4e5f6...", "signer": "did:axiom:pi:agent_connector_01" }`, {
@@ -331,8 +461,8 @@ export default {
         return html(getIndexHtml());
       }
 
-      // 404 for unrecognized subdomains
-      return html(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>404 — PAI Universe</title><meta property="og:title" content="404 — PAI Universe"/><meta property="og:type" content="website"/><meta property="og:image" content="https://axiomid.app/api/og?title=404%20%E2%80%94%20PAI%20Universe&domain=axiomid.app"/><meta property="og:url" content="https://axiomid.app/"/><style>body{background:#020617;color:#e2e8f0;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}div{text-align:center}h1{font-size:4rem;color:#00f0ff;margin-bottom:1rem}p{color:#94a3b8}a{color:#00f0ff;text-decoration:none}a:hover{text-decoration:underline}</style></head><body><div><h1>404</h1><p>Unknown protocol subdomain: <strong>${key}.axiomid.app</strong></p><p><a href="https://index.axiomid.app">← Return to PAI Index</a></p></div></body></html>`, 404);
+      // 404 for unrecognized subdomains (HTML-escape key to prevent reflected XSS)
+      return html(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>404 — PAI Universe</title><meta property="og:title" content="404 — PAI Universe"/><meta property="og:type" content="website"/><meta property="og:image" content="https://axiomid.app/api/og?title=404%20%E2%80%94%20PAI%20Universe&domain=axiomid.app"/><meta property="og:url" content="https://axiomid.app/"/><style>body{background:#020617;color:#e2e8f0;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}div{text-align:center}h1{font-size:4rem;color:#00f0ff;margin-bottom:1rem}p{color:#94a3b8}a{color:#00f0ff;text-decoration:none}a:hover{text-decoration:underline}</style></head><body><div><h1>404</h1><p>Unknown protocol subdomain: <strong>${escapeHtml(key)}.axiomid.app</strong></p><p><a href="https://index.axiomid.app">← Return to PAI Index</a></p></div></body></html>`, 404);
     } catch (err) {
       return new Response(JSON.stringify({ error: "Internal Server Error", message: err instanceof Error ? err.message : "Unknown error" }), {
         status: 500,

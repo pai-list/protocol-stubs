@@ -131,17 +131,110 @@ const json = await res.json() as { status: string; currency: string; bounties: A
       }
     });
 
-    it("should serve /v1/tokens/issue API endpoint", async () => {
-      const req = new Request("https://aip.axiomid.app/v1/tokens/issue");
-      const res = await worker.fetch(req);
+    it("should reject unauthenticated or GET /v1/tokens/issue and mint unique CSPRNG tokens on authenticated POST", async () => {
+      const getRes = await worker.fetch(new Request("https://aip.axiomid.app/v1/tokens/issue"));
+      expect(getRes.status).toBe(405);
 
-      expect(res.status).toBe(200);
-      expect(res.headers.get("Content-Type")).toContain("application/json");
+      const unauthRes = await worker.fetch(
+        new Request("https://aip.axiomid.app/v1/tokens/issue", { method: "POST" }),
+        { AIP_ISSUER_SECRET: "issuer-secret-123" },
+      );
+      expect(unauthRes.status).toBe(401);
 
-      const json = await res.json() as { status: string; aip_token: string; expires_in: number };
-      expect(json.status).toBe("granted");
-      expect(json.aip_token).toMatch(/^aip_tok_/);
-      expect(json.expires_in).toBe(3600);
+      const authReq1 = new Request("https://aip.axiomid.app/v1/tokens/issue", {
+        method: "POST",
+        headers: { Authorization: "Bearer issuer-secret-123" },
+      });
+      const authReq2 = new Request("https://aip.axiomid.app/v1/tokens/issue", {
+        method: "POST",
+        headers: { Authorization: "Bearer issuer-secret-123" },
+      });
+      const res1 = await worker.fetch(authReq1, { AIP_ISSUER_SECRET: "issuer-secret-123" });
+      const res2 = await worker.fetch(authReq2, { AIP_ISSUER_SECRET: "issuer-secret-123" });
+
+      expect(res1.status).toBe(200);
+      expect(res2.status).toBe(200);
+
+      const json1 = (await res1.json()) as { status: string; aip_token: string; expires_in: number };
+      const json2 = (await res2.json()) as { aip_token: string };
+      expect(json1.status).toBe("granted");
+      expect(json1.aip_token).toMatch(/^aip_tok_[0-9a-f]{48}$/);
+      expect(json1.aip_token).not.toBe("aip_tok_9918237198273918");
+      expect(json1.aip_token).not.toBe(json2.aip_token);
+      expect(json1.expires_in).toBe(3600);
+    });
+
+    it("should enforce auth, strict bounty_id lookup, and HTTPS proof_url validation on bounty claims", async () => {
+      const env = { AIP_ISSUER_SECRET: "issuer-secret-123" };
+
+      // 1. Unauthenticated -> 401
+      const unauth = await worker.fetch(
+        new Request("https://earn.axiomid.app/api/bounties/bounty_kyc_audit_102/claim", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            agent_did: "did:axiom:pi:agent1",
+            proof_url: "https://earn.axiomid.app/heartbeat.md",
+          }),
+        }),
+        env,
+      );
+      expect(unauth.status).toBe(401);
+
+      // 2. Spoofed proof_url containing "commit" substring on evil host -> 422
+      const badProof = await worker.fetch(
+        new Request("https://earn.axiomid.app/api/bounties/bounty_kyc_audit_102/claim", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer issuer-secret-123",
+          },
+          body: JSON.stringify({
+            agent_did: "did:axiom:pi:agent1",
+            proof_url: "https://evil.example/?x=commit",
+          }),
+        }),
+        env,
+      );
+      expect(badProof.status).toBe(422);
+
+      // 3. Unknown bounty_id -> 404 (no fallback to DEFAULT_BOUNTIES[0])
+      const unknown = await worker.fetch(
+        new Request("https://earn.axiomid.app/api/bounties/nonexistent_bounty/claim", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer issuer-secret-123",
+          },
+          body: JSON.stringify({
+            agent_did: "did:axiom:pi:agent1",
+            proof_url: "https://earn.axiomid.app/heartbeat.md",
+          }),
+        }),
+        env,
+      );
+      expect(unknown.status).toBe(404);
+
+      // 4. Valid authenticated claim -> 200 with CSPRNG token
+      const valid = await worker.fetch(
+        new Request("https://earn.axiomid.app/api/bounties/bounty_kyc_audit_102/claim", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer issuer-secret-123",
+          },
+          body: JSON.stringify({
+            agent_did: "did:axiom:pi:agent1",
+            proof_url: "https://github.com/pai-list/AxiomID/commit/31c0a8f2",
+          }),
+        }),
+        env,
+      );
+      expect(valid.status).toBe(200);
+      const claimData = (await valid.json()) as { status: string; aip_token: string; reward_pi: number };
+      expect(claimData.status).toBe("claimed");
+      expect(claimData.reward_pi).toBe(100);
+      expect(claimData.aip_token).toMatch(/^aip_tok_[0-9a-f]{48}$/);
     });
 
     it("should serve /spec.ppp plain text protocol specification", async () => {
