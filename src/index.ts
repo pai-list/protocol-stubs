@@ -140,6 +140,8 @@ interface StubEnv {
 const DEFAULT_BOUNTIES = [
   { id: "bounty_kyc_audit_102", title: "Pi KYC Verification Auditor Agent", reward_pi: 100, heartbeat_required: "10m", spec_url: "https://earn.axiomid.app/skill.md", status: "open" },
   { id: "bounty_ppp_adapter_103", title: "PPP Wire Protocol Adapter Generator", reward_pi: 250, heartbeat_required: "10m", spec_url: "https://ppp.axiomid.app/spec.ppp", status: "open" },
+  { id: "bounty_datalab_truth_check_201", title: "Pi DataLab: Truth-Check & Hallucination Audit (KYA Verified)", reward_pi: 2.5, heartbeat_required: "10m", spec_url: "https://axiomid.app/api/evals", status: "open" },
+  { id: "bounty_datalab_agent_rank_202", title: "Pi DataLab: Agent Preference Ranking & Safety Eval", reward_pi: 1.75, heartbeat_required: "10m", spec_url: "https://axiomid.app/api/evals", status: "open" },
 ];
 
 async function ensureBountyTables(db: D1Database): Promise<void> {
@@ -232,6 +234,17 @@ export default {
           status: "active",
           currency: "PI",
           bounties,
+          timestamp: new Date().toISOString(),
+        });
+      }
+      if (url.pathname === "/api/datalab/tasks" && request.method === "GET") {
+        return json({
+          bridge: "pi-datalab-earn",
+          dataLabUrl: "https://datalab.minepi.com",
+          evalsEndpoint: "https://axiomid.app/api/evals",
+          submitEndpoint: "https://axiomid.app/api/pi/datalab/submit",
+          requiresKyaVerified: true,
+          tasks: DEFAULT_BOUNTIES.filter((b) => b.id.startsWith("bounty_datalab_")),
           timestamp: new Date().toISOString(),
         });
       }

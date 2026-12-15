@@ -300,5 +300,25 @@ const json = await res.json() as { status: string; currency: string; bounties: A
         expect(await res.text()).toContain(title);
       }
     });
+
+    it("should expose Pi DataLab Truth-Check & Agent Eval bounties on earn.axiomid.app", async () => {
+      const bountiesRes = await worker.fetch(new Request("https://earn.axiomid.app/api/bounties"));
+      expect(bountiesRes.status).toBe(200);
+      const bountiesData = (await bountiesRes.json()) as { bounties: Array<{ id: string }> };
+      expect(bountiesData.bounties.some((b) => b.id === "bounty_datalab_truth_check_201")).toBe(true);
+
+      const dlRes = await worker.fetch(new Request("https://earn.axiomid.app/api/datalab/tasks"));
+      expect(dlRes.status).toBe(200);
+      const dlData = (await dlRes.json()) as {
+        bridge: string;
+        evalsEndpoint: string;
+        requiresKyaVerified: boolean;
+        tasks: Array<{ id: string }>;
+      };
+      expect(dlData.bridge).toBe("pi-datalab-earn");
+      expect(dlData.evalsEndpoint).toBe("https://axiomid.app/api/evals");
+      expect(dlData.requiresKyaVerified).toBe(true);
+      expect(dlData.tasks.length).toBeGreaterThanOrEqual(2);
+    });
   });
 });
